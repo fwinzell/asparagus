@@ -29,7 +29,8 @@ dependencies = [
     "torchvision==0.21.0",
     "wandb>=0.23.0",
     "huggingface-hub>=1.5.0",
-    "einops>=0.8.2"
+    "einops>=0.8.2",
+    "h5py>=3.10.0"
 ]
 
 
@@ -69,6 +70,10 @@ docs = [
     "mkdocs>=1.6.0",
     "mkdocstrings[python]>=0.27.0",
 ]
+report-generation = [
+    "transformers>=4.51.3",
+    "peft>=0.15.2",
+]
 
 
 [project.scripts]
@@ -91,6 +96,8 @@ asp_linear_probe = 'asparagus.pipeline.run.linear_probe:main'
 asp_eval_box_run = 'asparagus.pipeline.run.eval_box:main'
 asp_eval_box_prepare_data = 'asparagus.pipeline.run.eval_box:prepare_data'
 asp_eval_box_collect_results = 'asparagus.pipeline.run.eval_box:collect_results'
+asp_generate_synthetic_report_data = 'asparagus.scripts.generate_synthetic_report_data:main'
+asp_train_report_generation = 'asparagus.scripts.FOMO27.train_qwen3_report:main'
 
 
 [tool.setuptools.packages.find]
