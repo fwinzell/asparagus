@@ -25,6 +25,44 @@ REPORT_TEMPLATES = (
     "FINDINGS: The brain parenchyma and ventricular system are unremarkable "
     "in this synthetic example.\n\n"
     "IMPRESSION: No acute finding in this synthetic example.",
+    "FINDINGS: No restricted diffusion is described. The midline structures "
+    "are maintained, and the ventricles are not enlarged.\n\n"
+    "IMPRESSION: No acute infarct or mass effect in this synthetic example.",
+    "FINDINGS: The cerebral hemispheres are symmetric. No extra-axial "
+    "collection or midline shift is identified.\n\n"
+    "IMPRESSION: No acute intracranial process described.",
+    "FINDINGS: The cerebellum and brainstem are unremarkable. The basal "
+    "cisterns are patent, and ventricular size is within expected limits.\n\n"
+    "IMPRESSION: No acute posterior fossa abnormality described.",
+    "FINDINGS: Gray-white differentiation is preserved. No focal signal "
+    "abnormality, mass, or hydrocephalus is identified.\n\n"
+    "IMPRESSION: Unremarkable synthetic brain MRI.",
+    "FINDINGS: No acute hemorrhage or extra-axial fluid collection is "
+    "described. The ventricles and sulci are within expected limits.\n\n"
+    "IMPRESSION: No acute intracranial abnormality described.",
+    "FINDINGS: The corpus callosum and midline structures appear intact. "
+    "No mass effect or shift is identified.\n\n"
+    "IMPRESSION: No focal intracranial finding in this synthetic report.",
+    "FINDINGS: The brain parenchyma has a symmetric appearance without a "
+    "discrete lesion. No ventricular dilatation is described.\n\n"
+    "IMPRESSION: No acute finding; synthetic report text.",
+    "FINDINGS: No focal abnormality is seen in the visualized brain. The "
+    "extra-axial spaces are unremarkable.\n\n"
+    "IMPRESSION: Unremarkable synthetic intracranial examination.",
+    "FINDINGS: The major midline structures are in expected position. No "
+    "hydrocephalus, mass effect, or focal parenchymal signal change is "
+    "described.\n\n"
+    "IMPRESSION: No acute intracranial finding described.",
+    "FINDINGS: Brain volume and ventricular caliber are within expected "
+    "limits for this synthetic example. No extra-axial collection is "
+    "identified.\n\n"
+    "IMPRESSION: No acute abnormality described.",
+    "FINDINGS: No focal diffusion abnormality or space-occupying lesion is "
+    "described. The posterior fossa structures are unremarkable.\n\n"
+    "IMPRESSION: No acute intracranial finding in this synthetic report.",
+    "FINDINGS: The supratentorial structures are symmetric, without midline "
+    "shift. The ventricles are normal in configuration.\n\n"
+    "IMPRESSION: No mass effect or hydrocephalus described.",
 )
 
 

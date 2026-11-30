@@ -249,6 +249,6 @@ if __name__ == "__main__":
             --devices 1 \
             --dtype float32 \
             --precision 32-true \
-            --output_dir /Users/filipwinzell/Python/P1/asparagus_models/FOMO27/qwen3-report \
+            --output-dir /Users/filipwinzell/Python/P1/asparagus_models/FOMO27/qwen3-report 
     """
     main()
