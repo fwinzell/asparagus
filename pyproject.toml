@@ -71,8 +71,8 @@ docs = [
     "mkdocstrings[python]>=0.27.0",
 ]
 report-generation = [
-    "transformers>=4.51.3",
-    "peft>=0.15.2",
+    "transformers>=5.20.2",
+    "peft>=0.22.0",
 ]
 
 

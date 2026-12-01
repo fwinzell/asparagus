@@ -1,4 +1,4 @@
-"""Train Qwen 3 with projected 3D features for synthetic report generation."""
+"""Train Qwen 3 or Qwen3.5 with projected 3D features for report generation."""
 
 import argparse
 import json
@@ -159,9 +159,9 @@ def _parse_widths(value: str) -> tuple[int, ...]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a Qwen 3 report generator from precomputed MRI features.")
+    parser = argparse.ArgumentParser(description="Train a Qwen report generator from precomputed MRI features.")
     parser.add_argument("--manifest", type=Path, required=True, help="Path to the generated manifest.csv.")
-    parser.add_argument("--model-id", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--model-path", type=Path, required=True, help="Local Transformers model directory; Hub access is disabled.")
     parser.add_argument("--feature-dim", type=int, default=1)
     parser.add_argument("--mlp-hidden-dims", default="", help="Comma-separated projector widths; empty means linear projection.")
     parser.add_argument("--activation", choices=("gelu", "relu", "silu"), default="gelu")
@@ -170,7 +170,11 @@ def main() -> None:
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=16)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
-    parser.add_argument("--lora-target-modules", default="q_proj,k_proj,v_proj,o_proj")
+    parser.add_argument(
+        "--lora-target-modules",
+        default=None,
+        help="Comma-separated LoRA targets; defaults are selected for the detected Qwen family.",
+    )
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -188,7 +192,7 @@ def main() -> None:
         raise SystemExit("--max-steps must be at least 1")
 
     model, tokenizer = load_qwen_feature_report_model(
-        model_id=args.model_id,
+        model_path=args.model_path,
         feature_dim=args.feature_dim,
         mlp_hidden_dims=_parse_widths(args.mlp_hidden_dims),
         activation=args.activation,
@@ -197,7 +201,11 @@ def main() -> None:
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
-        lora_target_modules=tuple(args.lora_target_modules.split(",")),
+        lora_target_modules=(
+            tuple(module.strip() for module in args.lora_target_modules.split(",") if module.strip())
+            if args.lora_target_modules
+            else None
+        ),
         gradient_checkpointing=args.gradient_checkpointing,
     )
     data_module = SyntheticReportDataModule(
@@ -245,6 +253,7 @@ if __name__ == "__main__":
     Example:
     python -m asparagus.scripts.FOMO27.train_qwen3_report \
             --manifest /Users/filipwinzell/Datasets/FOMO27/manifest.csv \
+            --model-path /Users/filipwinzell/Python/P1/huggingface/models/Qwen3.5-4B \
             --accelerator mps \
             --devices 1 \
             --dtype float32 \
