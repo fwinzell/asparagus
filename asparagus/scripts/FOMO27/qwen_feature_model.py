@@ -212,7 +212,7 @@ def _parse_widths(value: str) -> tuple[int, ...]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Load Qwen 3/Qwen3.5, a feature projector, and LoRA adapters.")
     parser.add_argument("--model-path", type=Path, required=True, help="Local Transformers model directory (Hub access is disabled).")
-    parser.add_argument("--feature-dim", type=int, default=1, help="Input feature channel dimension d.")
+    parser.add_argument("--feature-dim", type=int, default=1024, help="Input feature channel dimension d.")
     parser.add_argument("--mlp-hidden-dims", default="", help="Comma-separated MLP hidden widths; empty means one linear layer.")
     parser.add_argument("--activation", choices=("gelu", "relu", "silu"), default="gelu")
     parser.add_argument("--dropout", type=float, default=0.0)

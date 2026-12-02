@@ -1,8 +1,12 @@
 """Train Qwen 3 or Qwen3.5 with projected 3D features for report generation."""
 
 import argparse
+import importlib.metadata
 import json
+import platform
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import lightning as L
@@ -87,10 +91,26 @@ class QwenReportTrainingModule(L.LightningModule):
         )
         labels[:, feature_embeddings.shape[1] :] = token_ids.masked_fill(text_attention_mask == 0, -100)
 
+        # A causal LM's logits at position t predict the label at t + 1. Keep
+        # only positions predicting report tokens: the final feature-prefix
+        # position predicts report token 0, followed by each prior report
+        # position predicting the next token. Avoiding logits for the 1,728
+        # feature positions saves substantial memory with Qwen's large vocab.
+        prefix_length = feature_embeddings.shape[1]
+        report_length = token_ids.shape[1]
+        logits_positions = torch.arange(
+            prefix_length - 1,
+            prefix_length + report_length - 1,
+            device=features.device,
+        )
+        report_targets = token_ids.masked_fill(text_attention_mask == 0, -100)
+
         output = self.model.qwen(
             inputs_embeds=input_embeddings,
             attention_mask=attention_mask,
             labels=labels,
+            shift_labels=report_targets,
+            logits_to_keep=logits_positions,
             use_cache=False,
         )
         loss = output.loss
@@ -158,6 +178,98 @@ def _parse_widths(value: str) -> tuple[int, ...]:
     return tuple(int(width.strip()) for width in value.split(","))
 
 
+def _create_run_dir(output_root: Path) -> tuple[str, Path]:
+    """Create a unique UTC timestamped run directory under ``output_root``."""
+    output_root = output_root.expanduser().resolve()
+    run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}"
+    run_dir = output_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_id, run_dir
+
+
+def _package_version(package_name: str) -> str | None:
+    try:
+        return importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _write_run_config(args: argparse.Namespace, run_id: str, run_dir: Path, model: torch.nn.Module) -> Path:
+    """Save requested settings and resolved run metadata before training."""
+    arguments = vars(args).copy()
+    for path_key in ("manifest", "model_path", "output_dir"):
+        arguments[path_key] = str(Path(arguments[path_key]).expanduser().resolve())
+
+    visible_gpus = []
+    if torch.cuda.is_available():
+        visible_gpus = [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]
+
+    qwen_config = model.qwen.config
+    peft_configs = getattr(model.qwen, "peft_config", {})
+    active_peft_config = next(iter(peft_configs.values()), None)
+    lora_settings = None
+    if active_peft_config is not None:
+        lora_settings = {
+            "rank": getattr(active_peft_config, "r", None),
+            "alpha": getattr(active_peft_config, "lora_alpha", None),
+            "dropout": getattr(active_peft_config, "lora_dropout", None),
+            "target_modules": getattr(active_peft_config, "target_modules", None),
+            "bias": getattr(active_peft_config, "bias", None),
+            "task_type": getattr(active_peft_config, "task_type", None),
+        }
+    run_config = {
+        "run_id": run_id,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "run_dir": str(run_dir),
+        "arguments": arguments,
+        "model": {
+            "model_type": getattr(qwen_config, "model_type", None),
+            "model_config": qwen_config.to_dict(),
+            "feature_projector_input_dim": model.feature_projector.input_dim,
+            "feature_projector_output_dim": model.feature_projector.output_dim,
+            "feature_projector_hidden_dims": _parse_widths(args.mlp_hidden_dims),
+            "feature_projector_trainable_parameters": sum(
+                parameter.numel() for parameter in model.feature_projector.parameters() if parameter.requires_grad
+            ),
+            "lora": lora_settings,
+        },
+        "data": {
+            "manifest_path": arguments["manifest"],
+            "batch_size": args.batch_size,
+            "num_workers": args.num_workers,
+            "feature_key": "features",
+            "train_split": "train",
+            "validation_split": None if args.skip_validation else "val",
+        },
+        "trainer": {
+            "accelerator": args.accelerator,
+            "devices": args.devices,
+            "precision": args.precision,
+            "max_steps": args.max_steps,
+            "max_epochs": -1,
+            "limit_val_batches": 0 if args.skip_validation else 1.0,
+            "check_val_every_n_epoch": 1,
+            "gradient_accumulation_steps": 1,
+            "logger": False,
+            "checkpointing": False,
+        },
+        "environment": {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "torch": torch.__version__,
+            "lightning": _package_version("lightning"),
+            "transformers": _package_version("transformers"),
+            "peft": _package_version("peft"),
+            "cuda_available": torch.cuda.is_available(),
+            "visible_gpu_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
+            "visible_gpus": visible_gpus,
+        },
+    }
+    config_path = run_dir / "config.json"
+    config_path.write_text(json.dumps(run_config, indent=2, default=str) + "\n", encoding="utf-8")
+    return config_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train a Qwen report generator from precomputed MRI features.")
     parser.add_argument("--manifest", type=Path, required=True, help="Path to the generated manifest.csv.")
@@ -186,10 +298,18 @@ def main() -> None:
     parser.add_argument("--accelerator", choices=("auto", "cpu", "gpu", "mps"), default="auto")
     parser.add_argument("--precision", default="bf16-mixed")
     parser.add_argument("--skip-validation", action="store_true")
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/qwen3_report"))
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for projector initialization, data-loader workers, and training.",
+    )
+    parser.add_argument("--output-dir", type=Path, default=Path("runs/qwen3_report"), help="Parent directory for timestamped run folders.")
     args = parser.parse_args()
     if args.max_steps < 1:
         raise SystemExit("--max-steps must be at least 1")
+
+    L.seed_everything(args.seed, workers=True)
 
     model, tokenizer = load_qwen_feature_report_model(
         model_path=args.model_path,
@@ -222,7 +342,12 @@ def main() -> None:
         max_report_tokens=args.max_report_tokens,
     )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    run_id, run_dir = _create_run_dir(args.output_dir)
+    config_path = _write_run_config(args, run_id, run_dir, model)
+    print(f"Run ID: {run_id}")
+    print(f"Run directory: {run_dir}")
+    print(f"Run configuration: {config_path}")
+
     trainer = L.Trainer(
         accelerator=args.accelerator,
         devices=args.devices,
@@ -233,8 +358,8 @@ def main() -> None:
         check_val_every_n_epoch=1,
         logger=False,
         enable_checkpointing=False,
-        callbacks=[TrainingCostCallback(args.output_dir)],
-        default_root_dir=args.output_dir,
+        callbacks=[TrainingCostCallback(run_dir)],
+        default_root_dir=run_dir,
         log_every_n_steps=1,
         enable_progress_bar=True,
     )
@@ -242,15 +367,15 @@ def main() -> None:
 
     # Save the compact trainable pieces without duplicating frozen Qwen weights.
     if trainer.is_global_zero:
-        model.qwen.save_pretrained(args.output_dir / "lora_adapter")
-        torch.save(model.feature_projector.state_dict(), args.output_dir / "feature_projector.pt")
-        tokenizer.save_pretrained(args.output_dir / "tokenizer")
-        print(f"Saved LoRA adapter, projector, and tokenizer under {args.output_dir}")
+        model.qwen.save_pretrained(run_dir / "lora_adapter")
+        torch.save(model.feature_projector.state_dict(), run_dir / "feature_projector.pt")
+        tokenizer.save_pretrained(run_dir / "tokenizer")
+        print(f"Saved LoRA adapter, projector, and tokenizer under {run_dir}")
 
 
 if __name__ == "__main__":
     """
-    Example:
+    Examples:
     python -m asparagus.scripts.FOMO27.train_qwen3_report \
             --manifest /Users/filipwinzell/Datasets/FOMO27/manifest.csv \
             --model-path /Users/filipwinzell/Python/P1/huggingface/models/Qwen3.5-4B \
@@ -259,5 +384,12 @@ if __name__ == "__main__":
             --dtype float32 \
             --precision 32-true \
             --output-dir /Users/filipwinzell/Python/P1/asparagus_models/FOMO27/qwen3-report 
+
+
+    python -m asparagus.scripts.FOMO27.train_qwen3_report \
+            --manifest /users/people/filwin_r/data/FOMO27/synth10k_d_1024/manifest.csv \
+            --model-path /users/people/filwin_r/huggingface/models/Qwen3.5-2B \
+            --feature-dim 1024 \
+            --output-dir /users/people/filwin_r/output/asparagus_models/FOMO27/qwen3-report \
     """
     main()
