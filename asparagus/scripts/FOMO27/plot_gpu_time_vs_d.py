@@ -13,13 +13,14 @@ import matplotlib.pyplot as plt
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--main_dir", type=Path, required=True, help="Main output directory containing run folders.")
     parser.add_argument("folders", nargs="+", type=Path, help="Run folders under the output main directory")
     parser.add_argument("--output", type=Path, default=Path("gpu_time_vs_feature_dim.png"))
     args = parser.parse_args()
 
     points = []
     for folder in args.folders:
-        with (folder / "training_cost.json").open(encoding="utf-8") as file:
+        with (args.main_dir / folder / "training_cost.json").open(encoding="utf-8") as file:
             cost = json.load(file)
         with (folder / "config.json").open(encoding="utf-8") as file:
             config = json.load(file)
