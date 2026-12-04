@@ -11,6 +11,11 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+if __package__:
+    from . import gen_reports
+else:
+    import gen_reports
+
 
 REPORT_TEMPLATES = (
     "FINDINGS: The brain parenchyma demonstrates no focal signal abnormality. "
@@ -76,6 +81,10 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42, help="Random seed for features, reports, and split assignment.")
     parser.add_argument("--train-fraction", type=float, default=0.8, help="Training fraction (default: 0.8).")
     parser.add_argument("--val-fraction", type=float, default=0.1, help="Validation fraction (default: 0.1); remainder is test.")
+    parser.add_argument(
+        "--longer_reports", "--longer-reports", action="store_true",
+        help="Generate longer MRI reports using gen_reports.py.",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Allow writing into an existing output directory.")
     return parser.parse_args()
 
@@ -97,6 +106,8 @@ def main():
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(args.seed)
+    if args.longer_reports:
+        gen_reports.R.seed(args.seed)
     indices = rng.permutation(args.num_scans)
     n_train = int(args.num_scans * args.train_fraction)
     n_val = int(args.num_scans * args.val_fraction)
@@ -119,8 +130,13 @@ def main():
                 h5_file.attrs["scan_id"] = scan_id
                 h5_file.attrs["synthetic"] = True
 
-            report = REPORT_TEMPLATES[int(rng.integers(len(REPORT_TEMPLATES)))]
-            report_path.write_text(report + "\n", encoding="utf-8")
+            # Keep the template draw in both modes so later feature arrays match for the same seed.
+            template_index = int(rng.integers(len(REPORT_TEMPLATES)))
+            if args.longer_reports:
+                report, _, _ = gen_reports.build(gen_reports.DEFAULT_W)
+            else:
+                report = REPORT_TEMPLATES[template_index] + "\n"
+            report_path.write_text(report, encoding="utf-8")
             writer.writerow(
                 {
                     "scan_id": scan_id,
