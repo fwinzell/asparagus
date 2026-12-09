@@ -31,13 +31,27 @@ def read_worklist(worklist: Path) -> list[Path]:
     return scans
 
 
+def find_scans(ct_root: Path) -> list[Path]:
+    """Find NIfTIs in patient/study/CT/series/Processed/dcm2niix folders."""
+    pattern = "*/*/CT/*/Processed/dcm2niix/*.nii.gz"
+    scans = sorted(scan for scan in ct_root.glob(pattern) if scan.is_file())
+    if not scans:
+        raise ValueError(f"no scan files match {pattern}")
+    return scans
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "worklist",
+        "source",
         type=Path,
-        help="One-column CSV, optionally headed file_path, path, or nifti_path. "
-        "Relative paths are resolved from the CSV directory.",
+        help="CT root containing patient folders, or a one-column CSV worklist. "
+        "Relative worklist entries are resolved from the CSV directory.",
+    )
+    parser.add_argument(
+        "--one-case",
+        action="store_true",
+        help="Process only the first scan in sorted folder order or worklist order.",
     )
     parser.add_argument(
         "--device",
@@ -51,10 +65,14 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    source = Path(os.path.abspath(args.source))
     try:
-        scans = read_worklist(Path(os.path.abspath(args.worklist)))
+        scans = find_scans(source) if source.is_dir() else read_worklist(source)
     except (OSError, ValueError, csv.Error) as error:
-        parser.error(f"Could not read {args.worklist}: {error}")
+        parser.error(f"Could not find scans in {source}: {error}")
+
+    if args.one_case:
+        scans = scans[:1]
 
     try:
         from totalsegmentator.python_api import totalsegmentator
