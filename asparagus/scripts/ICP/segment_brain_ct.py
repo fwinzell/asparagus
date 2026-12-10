@@ -99,9 +99,6 @@ def main() -> int:
     except (OSError, ValueError, csv.Error) as error:
         parser.error(f"Could not find scans in {source}: {error}")
 
-    if args.one_case:
-        scans = scans[:1]
-
     if not args.check_only:
         try:
             from totalsegmentator.python_api import totalsegmentator
@@ -115,6 +112,9 @@ def main() -> int:
 
     completed = skipped = failed = 0
     for scan in scans:
+        if args.one_case and completed > 0:
+            break
+
         if not scan.name.endswith((".nii", ".nii.gz")) or not scan.is_file():
             print(f"Error: expected a .nii or .nii.gz file: {scan}", file=sys.stderr)
             failed += 1
