@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+DCM2NIIX_VERSION = "1.0.20261029"
 
 def read_worklist(worklist: Path) -> list[Path]:
     """Read a one-column CSV, resolving relative paths from its directory."""
@@ -33,11 +34,33 @@ def read_worklist(worklist: Path) -> list[Path]:
 
 def find_scans(ct_root: Path) -> list[Path]:
     """Find NIfTIs in patient/study/CT/series/Processed/dcm2niix folders."""
-    pattern = "*/*/CT/*/Processed/dcm2niix/*.nii.gz"
+    pattern = f"*/*/CT/*/Processed/dcm2niix_v{DCM2NIIX_VERSION}/*.nii.gz"
     scans = sorted(scan for scan in ct_root.glob(pattern) if scan.is_file())
     if not scans:
         raise ValueError(f"no scan files match {pattern}")
     return scans
+
+
+def check_scan_load(scan: Path) -> tuple[bool, str]:
+    """Read the NIfTI header and all voxels before running segmentation."""
+    from nibabel import load
+
+    try:
+        image = load(scan)
+        data = image.get_fdata(dtype="float32", caching="unchanged")
+    except Exception as error:
+        #raise RuntimeError(f"failed to load {scan}: {type(error).__name__}: {error}") from error
+        return False, f"failed to load {scan}: {type(error).__name__}: {error}"
+    
+    if len(image.shape) < 3 or 0 in image.shape:
+        #raise ValueError(f"expected a nonempty volume with at least 3 dimensions, got {image.shape}")
+        return False, f"expected a nonempty volume with at least 3 dimensions, got {image.shape}"
+
+    if any(dim < 3 for dim in image.shape[:3]):
+        #raise ValueError(f"expected a volume with at least 3 voxels in each dimension, got {image.shape}")
+        return False, f"expected a volume with at least 3 voxels in each dimension, got {image.shape}"
+    
+    return True, f"successfully loaded {scan} with shape {image.shape}"
 
 
 def main() -> int:
@@ -52,6 +75,11 @@ def main() -> int:
         "--one-case",
         action="store_true",
         help="Process only the first scan in sorted folder order or worklist order.",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Check how many of the selected NIfTI volumes load without running segmentation.",
     )
     parser.add_argument(
         "--device",
@@ -74,11 +102,12 @@ def main() -> int:
     if args.one_case:
         scans = scans[:1]
 
-    try:
-        from totalsegmentator.python_api import totalsegmentator
-    except ImportError as error:
-        print(f"Error importing the TotalSegmentator Python API: {error}", file=sys.stderr)
-        return 1
+    if not args.check_only:
+        try:
+            from totalsegmentator.python_api import totalsegmentator
+        except ImportError as error:
+            print(f"Error importing the TotalSegmentator Python API: {error}", file=sys.stderr)
+            return 1
 
     tasks = ["brain_structures"]
     if args.ventricle_parts:
@@ -89,6 +118,15 @@ def main() -> int:
         if not scan.name.endswith((".nii", ".nii.gz")) or not scan.is_file():
             print(f"Error: expected a .nii or .nii.gz file: {scan}", file=sys.stderr)
             failed += 1
+            continue
+
+        loaded, message = check_scan_load(scan)
+        if not loaded:
+            print(f"Error: {message}", file=sys.stderr)
+            failed += 1
+            continue
+        
+        if args.check_only:
             continue
 
         scan_output = scan.parent / "TotalSegmentator" / scan.name
@@ -122,7 +160,10 @@ def main() -> int:
             print(f"Saved {output}", flush=True)
             completed += 1
 
-    print(f"Completed tasks: {completed} | Skipped tasks: {skipped} | Errors: {failed}")
+    if args.check_only:
+        print(f"Loaded volumes: {len(scans) - failed} | Load errors: {failed}")
+    else:
+        print(f"Completed tasks: {completed} | Skipped tasks: {skipped} | Errors: {failed}")
     return int(failed > 0)
 
 
