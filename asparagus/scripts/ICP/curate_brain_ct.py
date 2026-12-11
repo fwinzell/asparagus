@@ -4,29 +4,15 @@
 The heuristics expect CT intensities in HU. Clear graphic strokes and probable
 screen captures can trigger a trim. Other endpoint discontinuities are flagged
 in ct_curation.csv for review. Each copied scan keeps its relative input path.
+Removed slices are saved as grayscale PNGs beside the curated volume.
 """
 
 import argparse
 import csv
-import os
 import shutil
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-
-def find_scans(root):
-    for folder, directories, filenames in os.walk(root, onerror=raise_walk_error):
-        directories[:] = sorted(name for name in directories if name.casefold() != "totalsegmentator")
-        for name in sorted(filenames):
-            if name.endswith((".nii", ".nii.gz")) and not name.startswith("._"):
-                path = Path(folder) / name
-                if path.is_file():
-                    yield path
-
-
-def raise_walk_error(error):
-    raise error
 
 
 def has_graphic_line(endpoint, neighbors):
@@ -104,6 +90,20 @@ def crop_endpoints(image, axis, trim_first, trim_last):
     return cropped
 
 
+def save_slice_png(plane, path):
+    """Preserve 8-bit grayscale or scale the slice's full intensity range for review."""
+    import numpy as np
+    from PIL import Image
+
+    pixels = plane.T.astype(np.float64)
+    low, high = pixels.min(), pixels.max()
+    if low < 0 or high > 255 or not np.all(pixels == np.rint(pixels)):
+        pixels -= low
+        if high > low:
+            pixels *= 255 / (high - low)
+    Image.fromarray(np.rint(pixels).astype(np.uint8)).save(path)
+
+
 def curate_scan(source, destination, slice_axis, flag_only, row):
     import nibabel as nib
     import numpy as np
@@ -132,6 +132,7 @@ def curate_scan(source, destination, slice_axis, flag_only, row):
     row["slice_axis"] = axis
     first_reason = last_reason = ""
     trim_first = trim_last = False
+    removed_slices = {}
     review_reason = ""
     if image.shape[axis] < 5:
         review_reason = "fewer than five slices for comparing each endpoint against three interior slices"
@@ -147,26 +148,46 @@ def curate_scan(source, destination, slice_axis, flag_only, row):
             review_reason = "inspect flagged endpoint slices"
         if flag_only:
             trim_first = trim_last = False
+        if trim_first:
+            removed_slices["first"] = planes[0].copy()
+        if trim_last:
+            removed_slices["last"] = planes[-1].copy()
         del planes
     del voxels
 
     row.update(first_slice=first_reason, last_slice=last_reason)
+    scan_name = destination.name.removesuffix(".nii.gz")
+    previews = {end: destination.with_name(f"{scan_name}.trimmed-{end}.png") for end in removed_slices}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".curate-", dir=destination.parent) as temp:
-        staged = Path(temp) / destination.name
+        staging = Path(temp)
+        staged = staging / destination.name
         if trim_first or trim_last:
             output = crop_endpoints(image, axis, trim_first, trim_last)
             nib.save(output, staged)
+            for end, preview in previews.items():
+                save_slice_png(removed_slices[end], staging / preview.name)
         else:
             shutil.copyfile(source, staged)
             output = image
-        staged.replace(destination)
+
+        published_previews = []
+        try:
+            for preview in previews.values():
+                (staging / preview.name).replace(preview)
+                published_previews.append(preview)
+            staged.replace(destination)
+        except OSError:
+            for preview in published_previews:
+                preview.unlink(missing_ok=True)
+            raise
 
     row.update(
         trimmed_first=int(trim_first),
         trimmed_last=int(trim_last),
         output_shape="x".join(map(str, output.shape)),
     )
+    row.update({f"trimmed_{end}_png": preview for end, preview in previews.items()})
     if review_reason:
         return "review", review_reason
     if trim_first or trim_last:
@@ -176,34 +197,36 @@ def curate_scan(source, destination, slice_axis, flag_only, row):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="existing directory containing CT .nii or .nii.gz files")
+    parser.add_argument("source", type=Path, help="existing CT root containing patient folders")
     parser.add_argument("destination", type=Path, help="new directory for curated CTs and ct_curation.csv")
     parser.add_argument(
         "--slice-axis", type=int, choices=(0, 1, 2), help="stored slice axis override (default: NIfTI slice axis or 2)"
     )
     parser.add_argument("--flag-only", action="store_true", help="copy valid CTs unchanged and report proposed trims")
     args = parser.parse_args()
-    source = args.source.expanduser().resolve()
-    destination = args.destination.expanduser().resolve()
-    if not source.is_dir():
-        parser.error(f"CT directory does not exist: {source}")
-    if destination.exists():
-        parser.error(f"destination already exists: {destination}")
+    ct_root = args.source.expanduser().resolve()
+    output_root = args.destination.expanduser().resolve()
+    if not ct_root.is_dir():
+        parser.error(f"CT directory does not exist: {ct_root}")
+    if output_root.exists():
+        parser.error(f"destination already exists: {output_root}")
 
     try:
-        scans = list(find_scans(source))
+        from asparagus.scripts.ICP.segment_brain_ct import find_scans
+
+        scans = [scan for scan in find_scans(ct_root) if not scan.name.startswith("._")]
         if not scans:
-            parser.error(f"no CT NIfTIs found under {source}")
+            parser.error(f"no CT NIfTIs found under {ct_root}")
         # Check dependencies before creating the destination or handling individual scans.
         import nibabel  # noqa: F401
         from asparagus.functional.loading import load_image_file  # noqa: F401
         from asparagus_preprocessing.utils.process_case import verify_3D_image_is_valid  # noqa: F401
 
-        destination.mkdir(parents=True, exist_ok=False)
-    except (OSError, ImportError) as error:
+        output_root.mkdir(parents=True, exist_ok=False)
+    except (OSError, ImportError, ValueError) as error:
         parser.error(str(error))
 
-    report = destination / "ct_curation.csv"
+    report = output_root / "ct_curation.csv"
     columns = (
         "input_path",
         "status",
@@ -216,6 +239,8 @@ def main():
         "trimmed_last",
         "output_shape",
         "output_path",
+        "trimmed_first_png",
+        "trimmed_last_png",
     )
     counts = Counter()
     trimmed = 0
@@ -223,7 +248,7 @@ def main():
         writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()
         for scan in scans:
-            target = destination / scan.relative_to(source)
+            target = output_root / scan.relative_to(ct_root)
             row = {"input_path": scan}
             try:
                 status, reason = curate_scan(scan, target, args.slice_axis, args.flag_only, row)
