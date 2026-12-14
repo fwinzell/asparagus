@@ -10,9 +10,17 @@ Removed slices are saved as grayscale PNGs beside the curated volume.
 import argparse
 import csv
 import shutil
+import sys
 from collections import Counter
+from os import SEEK_END
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+
+# Replace these with absolute server paths if the checkouts live elsewhere.
+# Each path should point to the checkout containing that project's pyproject.toml.
+ASPARAGUS_REPO = Path(__file__).resolve().parents[3]
+PREPROCESSING_REPO = ASPARAGUS_REPO.parent / "asparagus_preprocessing"
 
 
 def has_graphic_line(endpoint, neighbors):
@@ -195,21 +203,43 @@ def curate_scan(source, destination, slice_axis, flag_only, row):
     return "copied", ""
 
 
+def can_append_report(report, columns):
+    """Keep a previous report intact if its schema differs or a write was interrupted."""
+    with report.open("rb") as file:
+        file.seek(-1, SEEK_END)
+        if file.read(1) != b"\n":
+            return False
+    try:
+        with report.open(newline="", encoding="utf-8") as file:
+            reader = csv.reader(file, strict=True)
+            return next(reader, []) == list(columns) and all(len(row) == len(columns) for row in reader)
+    except (csv.Error, UnicodeError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="existing CT root containing patient folders")
-    parser.add_argument("destination", type=Path, help="new directory for curated CTs and ct_curation.csv")
+    parser.add_argument("destination", type=Path, help="directory for curated CTs and ct_curation.csv")
     parser.add_argument(
         "--slice-axis", type=int, choices=(0, 1, 2), help="stored slice axis override (default: NIfTI slice axis or 2)"
     )
     parser.add_argument("--flag-only", action="store_true", help="copy valid CTs unchanged and report proposed trims")
+    parser.add_argument("--resume", action="store_true", help="reuse the destination and skip patient directories already there")
     args = parser.parse_args()
     ct_root = args.source.expanduser().resolve()
     output_root = args.destination.expanduser().resolve()
     if not ct_root.is_dir():
         parser.error(f"CT directory does not exist: {ct_root}")
-    if output_root.exists():
-        parser.error(f"destination already exists: {output_root}")
+    if output_root == ct_root:
+        parser.error("source and destination must be different directories")
+    if output_root.exists() and not args.resume:
+        parser.error(f"destination already exists: {output_root}. Use --resume to skip patients already there.")
+
+    checkout_paths = [
+        str(repo) for repo in (ASPARAGUS_REPO, PREPROCESSING_REPO) if (repo / "pyproject.toml").is_file()
+    ]
+    sys.path[:0] = checkout_paths
 
     try:
         from asparagus.scripts.ICP.segment_brain_ct import find_scans
@@ -222,7 +252,8 @@ def main():
         from asparagus.functional.loading import load_image_file  # noqa: F401
         from asparagus_preprocessing.utils.process_case import verify_3D_image_is_valid  # noqa: F401
 
-        output_root.mkdir(parents=True, exist_ok=False)
+        output_root.mkdir(parents=True, exist_ok=args.resume)
+        existing_patients = {path.name for path in output_root.iterdir() if path.is_dir()} if args.resume else set()
     except (OSError, ImportError, ValueError) as error:
         parser.error(str(error))
 
@@ -244,11 +275,25 @@ def main():
     )
     counts = Counter()
     trimmed = 0
-    with report.open("x", newline="", encoding="utf-8") as file:
+    skipped_patients = set()
+    report_has_header = args.resume and report.exists() and report.stat().st_size > 0
+    if report_has_header and not can_append_report(report, columns):
+        with NamedTemporaryFile(prefix="ct_curation_resume_", suffix=".csv", dir=output_root, delete=False) as file:
+            report = Path(file.name)
+        print(f"Previous report has a different format or an incomplete row. Saving new results to {report}.")
+        report_has_header = False
+    with report.open("a" if args.resume else "x", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=columns)
-        writer.writeheader()
+        if not report_has_header:
+            writer.writeheader()
+            file.flush()
         for scan in scans:
-            target = output_root / scan.relative_to(ct_root)
+            relative = scan.relative_to(ct_root)
+            patient = relative.parts[0]
+            if patient in existing_patients:
+                skipped_patients.add(patient)
+                continue
+            target = output_root / relative
             row = {"input_path": scan}
             try:
                 status, reason = curate_scan(scan, target, args.slice_axis, args.flag_only, row)
@@ -259,10 +304,13 @@ def main():
                 trimmed += bool(row["trimmed_first"] or row["trimmed_last"])
             row.update(status=status, reason=reason)
             writer.writerow(row)
+            file.flush()
             counts[status] += 1
 
     written = counts["copied"] + counts["trimmed"] + counts["review"]
-    print(f"Scanned {len(scans)} NIfTIs and wrote {written} volumes ({trimmed} trimmed).")
+    if args.resume:
+        print(f"Skipped {len(skipped_patients)} patients with existing output directories.")
+    print(f"Scanned {sum(counts.values())} NIfTIs and wrote {written} volumes ({trimmed} trimmed).")
     print(f"Flagged {counts['review']} for review, excluded {counts['excluded']}, and recorded {counts['error']} errors.")
     print(f"Report: {report}")
     return int(counts["error"] > 0)
