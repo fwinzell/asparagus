@@ -1,23 +1,114 @@
 #!/usr/bin/env python3
-"""Open curated CTs marked for review, one at a time in CSV order."""
+"""Review curated CTs in CSV order and save each decision as it is made."""
 
 import argparse
 import csv
 import sys
 from pathlib import Path
+from shutil import copymode
+from tempfile import TemporaryDirectory
 
 if __package__:
+    from .curate_brain_ct import crop_endpoints, save_slice_png
     from .view_brain_ct import display_ct
 else:
+    from curate_brain_ct import crop_endpoints, save_slice_png
     from view_brain_ct import display_ct
 
 
-def read_review_cases(report):
+def read_report(report):
     with report.open(newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file, strict=True)
-        if not {"status", "output_path"}.issubset(reader.fieldnames or ()):
+        columns = reader.fieldnames or []
+        if not {"status", "output_path"}.issubset(columns):
             raise ValueError("expected a curation CSV with status and output_path columns")
-        return [row for row in reader if row["status"] == "review"]
+        rows = list(reader)
+        if any(None in row or None in row.values() for row in rows):
+            raise ValueError("the curation CSV contains an incomplete or malformed row")
+        return columns, rows
+
+
+def save_report(report, columns, rows, row, updated):
+    fields = columns + [field for field in updated if field not in columns]
+    with TemporaryDirectory(prefix=".ct-review-", dir=report.parent) as temp:
+        staged = Path(temp) / report.name
+        with staged.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(updated if candidate is row else candidate for candidate in rows)
+        copymode(report, staged)
+        staged.replace(report)
+    columns[:] = fields
+    row.update(updated)
+
+
+def apply_decision(report, columns, rows, row, scan, axis, decision):
+    updated = {"status": decision}
+    if decision == "copied":
+        updated["reason"] = f"{row.get('reason') or ''} - kept after review".lstrip()
+        save_report(report, columns, rows, row, {**row, **updated})
+        return
+
+    if not scan.resolve().is_relative_to(report.parent) or scan.is_symlink():
+        raise ValueError("the scan must be a regular file inside the curated root to delete or trim it")
+    if row.get("input_path"):
+        original = report.parent / Path(row["input_path"]).expanduser()
+        if original.exists() and scan.samefile(original):
+            raise ValueError("the output path points to the original scan")
+
+    with TemporaryDirectory(prefix=".ct-review-", dir=scan.parent) as temp:
+        directory = Path(temp)
+        backup = directory / "original.nii.gz"
+        preview = None
+        if decision == "trimmed":
+            import nibabel as nib
+
+            image = nib.load(scan)
+            if image.shape[axis] < 3:
+                raise ValueError("trimming would leave fewer than two slices")
+            cropped = crop_endpoints(image, axis, True, False)
+            if not image.header["qform_code"] and not image.header["sform_code"]:
+                affine = image.affine.copy()
+                affine[:3, 3] += affine[:3, axis]
+                cropped.set_sform(affine, code=2)
+            staged = directory / "trimmed.nii.gz"
+            nib.save(cropped, staged)
+            copymode(scan, staged)
+            preview = scan.with_name(f"{scan.name.removesuffix('.nii.gz')}.review-trimmed-first.png")
+            if preview.exists():
+                raise FileExistsError(f"review PNG already exists: {preview}")
+            selection = [slice(None)] * 3
+            selection[axis] = 0
+            save_slice_png(image.dataobj[tuple(selection)], directory / preview.name)
+            updated.update(
+                slice_axis=axis,
+                trimmed_first=1,
+                output_shape="x".join(map(str, cropped.shape)),
+                trimmed_first_png=str(preview),
+            )
+        else:
+            updated.update(
+                reason=f"{row.get('reason') or ''} - excluded after review".lstrip(),
+                output_path="",
+                output_shape="",
+            )
+
+        published_preview = False
+        try:
+            if decision == "trimmed":
+                backup.hardlink_to(scan)
+                (directory / preview.name).replace(preview)
+                published_preview = True
+                staged.replace(scan)
+            else:
+                scan.replace(backup)
+            save_report(report, columns, rows, row, {**row, **updated})
+        except BaseException:
+            if backup.exists():
+                backup.replace(scan)
+            if published_preview:
+                preview.unlink()
+            raise
 
 
 def main():
@@ -25,15 +116,17 @@ def main():
     parser.add_argument("report", type=Path, help="ct_curation.csv or a resume report")
     report = parser.parse_args().report.expanduser().resolve()
     try:
-        cases = read_review_cases(report)
+        columns, rows = read_report(report)
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))
+    cases = [row for row in rows if row["status"] == "review"]
     if not cases:
         print("No CTs marked for review.")
         return 0
 
     try:
         import matplotlib.pyplot as plt
+        import nibabel as nib
         from nibabel.filebasedimages import ImageFileError
     except ImportError as error:
         parser.exit(1, f"{error}. Install dependencies with python -m pip install nibabel matplotlib.\n")
@@ -51,13 +144,18 @@ def main():
             if not output_path:
                 raise ValueError("review row has no output_path")
             scan = report.parent / Path(output_path).expanduser()
-            axis = int(row["slice_axis"]) if row.get("slice_axis") else None
-            if axis not in (None, 0, 1, 2):
+            axis = int(row["slice_axis"]) if row.get("slice_axis") else nib.load(scan).header.get_dim_info()[2]
+            if axis is None:
+                axis = 2
+            if axis not in (0, 1, 2):
                 raise ValueError(f"invalid slice axis {axis}")
-            display_ct(scan, show_masks=False, slice_axis=axis)
+            decision = display_ct(scan, show_masks=False, slice_axis=axis, review_title=f"Review {index} of {len(cases)}")
+            if decision is not None:
+                apply_decision(report, columns, rows, row, scan, axis, decision)
+                print(f"  Saved as {decision}.", flush=True)
         except (OSError, ValueError, ImageFileError) as error:
             failed += 1
-            print(f"  Could not display CT: {error}", file=sys.stderr, flush=True)
+            print(f"  Could not complete review: {error}", file=sys.stderr, flush=True)
     return int(failed > 0)
 
 

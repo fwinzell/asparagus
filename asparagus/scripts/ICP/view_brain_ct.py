@@ -26,14 +26,14 @@ def main():
     parser.error(f"No 3D CT found in {args.directory}.")
 
 
-def display_ct(scan: Path, *, show_masks=True, slice_axis=None):
-    """Display one exact CT file and wait for its window to close."""
+def display_ct(scan: Path, *, show_masks=True, slice_axis=None, review_title=None):
+    """Display a CT and return the selected review action when applicable."""
     import matplotlib.pyplot as plt
     import nibabel as nib
     import numpy as np
     from matplotlib.colors import ListedColormap
     from matplotlib.patches import Patch
-    from matplotlib.widgets import Slider
+    from matplotlib.widgets import Button, Slider
 
     ct = nib.load(scan)
     if ct.ndim != 3 or min(ct.shape) < 2:
@@ -146,10 +146,41 @@ def display_ct(scan: Path, *, show_masks=True, slice_axis=None):
 
             slider.on_changed(update)
 
+    decision = None
+    buttons = []
+    if review_title is not None:
+        fig.suptitle(f"{review_title}\n{scan.name}")
+        fig.subplots_adjust(bottom=0.25)
+        slider.ax.set_position([0.16, 0.15, 0.60, 0.03])
+        confirm_delete = False
+
+        def choose(status):
+            def on_click(_event):
+                nonlocal decision, confirm_delete
+                if status == "excluded" and not confirm_delete:
+                    confirm_delete = True
+                    buttons[1].label.set_text("Confirm delete")
+                    fig.canvas.draw_idle()
+                    return
+                decision = status
+                plt.close(fig)
+            return on_click
+
+        for index, (label, status) in enumerate((
+            ("Keep as is", "copied"),
+            ("Delete scan", "excluded"),
+            ("Trim first slice", "trimmed"),
+        )):
+            axes = fig.add_axes([0.05 + 0.31 * index, 0.04, 0.28, 0.07])
+            button = Button(axes, label)
+            button.on_clicked(choose(status))
+            buttons.append(button)
+
     try:
         plt.show(block=True)
     finally:
         plt.close(fig)
+    return decision
 
 
 if __name__ == "__main__":
