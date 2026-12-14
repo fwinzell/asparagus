@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy 3D CT NIfTIs and screen the first and last acquired slices for artifacts.
+"""Copy 3D CT NIfTIs and trim constant slices or artifacts at either end.
 
 The heuristics expect CT intensities in HU. Clear graphic strokes and probable
 screen captures can trigger a trim. Other endpoint discontinuities are flagged
@@ -53,9 +53,14 @@ def has_graphic_line(endpoint, neighbors):
     return False
 
 
-def assess_endpoint(endpoint, neighbors):
+def assess_endpoint(endpoint, neighbors=None):
     """Return a reason and whether the endpoint meets an automatic trim rule."""
     import numpy as np
+
+    if np.all(endpoint == endpoint.flat[0]):
+        return "constant-intensity endpoint slice (including empty slices)", True
+    if neighbors is None:
+        return "", False
 
     if has_graphic_line(endpoint, neighbors):
         return "long high-contrast graphic stroke absent from adjacent slices", True
@@ -78,6 +83,37 @@ def assess_endpoint(endpoint, neighbors):
     ):
         return "probable 8-bit screen capture among HU-scaled slices", True
     return f"abrupt change from neighboring slices ({edge_difference:.1f} HU in clipped window)", False
+
+
+def count_constant_endpoints(planes):
+    """Count consecutive uniform slices from the outside of an ordered stack."""
+    for index, plane in enumerate(planes):
+        if not assess_endpoint(plane)[1]:
+            return index
+    return len(planes)
+
+
+def assess_stack(planes):
+    """Strip uniform padding and evaluate the first and last remaining slices."""
+    first = count_constant_endpoints(planes)
+    last = count_constant_endpoints(planes[first:][::-1])
+    core = planes[first : len(planes) - last]
+    counts = [first, last]
+    reasons = ["", ""]
+    flagged = False
+    for end, (ordered, constant_count) in enumerate(((core, first), (core[::-1], last))):
+        if len(ordered) >= 5:
+            reasons[end], trim = assess_endpoint(ordered[0], ordered[1:4])
+            if trim:
+                exposed_padding = count_constant_endpoints(ordered[1:])
+                counts[end] += 1 + exposed_padding
+                if exposed_padding:
+                    reasons[end] += " followed by constant-intensity slices"
+            elif reasons[end]:
+                flagged = True
+        if constant_count:
+            reasons[end] = "constant-intensity endpoint slices" + (f" and {reasons[end]}" if reasons[end] else "")
+    return counts, reasons, flagged
 
 
 def crop_endpoints(image, axis, trim_first, trim_last):
@@ -139,42 +175,44 @@ def curate_scan(source, destination, slice_axis, flag_only, row):
         axis = 2
     row["slice_axis"] = axis
     first_reason = last_reason = ""
-    trim_first = trim_last = False
-    removed_slices = {}
+    trim_first = trim_last = 0
     review_reason = ""
-    if image.shape[axis] < 5:
-        review_reason = "fewer than five slices for comparing each endpoint against three interior slices"
-    elif not verify_nifti_header_is_valid(image) or not np.isfinite(image.affine).all():
+    if image.shape[axis] < 3:
+        return "excluded", "fewer than three slices for comparing each endpoint against one interior slice"
+    planes = np.moveaxis(voxels, axis, 0)
+    if not verify_nifti_header_is_valid(image) or not np.isfinite(image.affine).all():
         review_reason = "missing or nonfinite spatial transform"
     else:
-        planes = np.moveaxis(voxels, axis, 0)
-        first_reason, trim_first = assess_endpoint(planes[0], planes[1:4])
-        last_reason, trim_last = assess_endpoint(planes[-1], planes[-2:-5:-1])
+        (trim_first, trim_last), (first_reason, last_reason), flagged = assess_stack(planes)
         if flag_only and (trim_first or trim_last):
             review_reason = "automatic trim candidate kept in flag-only mode"
-        elif (first_reason and not trim_first) or (last_reason and not trim_last):
+            trim_first = trim_last = 0
+        elif len(planes) - trim_first - trim_last < 2:
+            row.update(first_slice=first_reason, last_slice=last_reason)
+            return "excluded", "fewer than two slices would remain after removing uninformative endpoints"
+        elif flagged:
             review_reason = "inspect flagged endpoint slices"
-        if flag_only:
-            trim_first = trim_last = False
-        if trim_first:
-            removed_slices["first"] = planes[0].copy()
-        if trim_last:
-            removed_slices["last"] = planes[-1].copy()
-        del planes
+        elif len(planes) < 5 and not (trim_first or trim_last):
+            review_reason = "fewer than five slices for comparing each endpoint against three interior slices"
     del voxels
 
     row.update(first_slice=first_reason, last_slice=last_reason)
     scan_name = destination.name.removesuffix(".nii.gz")
-    previews = {end: destination.with_name(f"{scan_name}.trimmed-{end}.png") for end in removed_slices}
+    previews = {}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".curate-", dir=destination.parent) as temp:
         staging = Path(temp)
         staged = staging / destination.name
         if trim_first or trim_last:
+            for end, ordered, count in (("first", planes, trim_first), ("last", planes[::-1], trim_last)):
+                for index in range(count):
+                    suffix = end if index == 0 else f"{end}-{index + 1}"
+                    preview = destination.with_name(f"{scan_name}.trimmed-{suffix}.png")
+                    save_slice_png(ordered[index], staging / preview.name)
+                    previews[suffix] = preview
+            del planes, ordered
             output = crop_endpoints(image, axis, trim_first, trim_last)
             nib.save(output, staged)
-            for end, preview in previews.items():
-                save_slice_png(removed_slices[end], staging / preview.name)
         else:
             shutil.copyfile(source, staged)
             output = image
@@ -195,7 +233,7 @@ def curate_scan(source, destination, slice_axis, flag_only, row):
         trimmed_last=int(trim_last),
         output_shape="x".join(map(str, output.shape)),
     )
-    row.update({f"trimmed_{end}_png": preview for end, preview in previews.items()})
+    row.update({f"trimmed_{end}_png": previews[end] for end in ("first", "last") if end in previews})
     if review_reason:
         return "review", review_reason
     if trim_first or trim_last:

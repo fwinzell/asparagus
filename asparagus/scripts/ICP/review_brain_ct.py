@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review curated CTs in CSV order and save each decision as it is made."""
+"""Automatically exclude two-slice CTs, then open the remaining review cases."""
 
 import argparse
 import csv
@@ -111,6 +111,22 @@ def apply_decision(report, columns, rows, row, scan, axis, decision):
             raise
 
 
+def is_two_slice_scan(row):
+    """Use the current output dimensions and the stored acquisition axis."""
+    try:
+        shape = tuple(map(int, row.get("output_shape", "").split("x")))
+        axis = int(row.get("slice_axis", ""))
+    except ValueError:
+        return False
+    return len(shape) == 3 and min(shape) >= 2 and axis in (0, 1, 2) and shape[axis] == 2
+
+
+def curated_path(report, row):
+    if not row["output_path"]:
+        raise ValueError("review row has no output_path")
+    return report.parent / Path(row["output_path"]).expanduser()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="ct_curation.csv or a resume report")
@@ -124,6 +140,22 @@ def main():
         print("No CTs marked for review.")
         return 0
 
+    failed = 0
+    manual_cases = []
+    for row in cases:
+        if not is_two_slice_scan(row):
+            manual_cases.append(row)
+            continue
+        try:
+            scan = curated_path(report, row)
+            apply_decision(report, columns, rows, row, scan, None, "excluded")
+            print(f"Automatically excluded two-slice CT {scan}.", flush=True)
+        except (OSError, ValueError) as error:
+            failed += 1
+            print(f"  Could not exclude {row['output_path']}: {error}", file=sys.stderr, flush=True)
+    if not manual_cases:
+        return int(failed > 0)
+
     try:
         import matplotlib.pyplot as plt
         import nibabel as nib
@@ -133,23 +165,22 @@ def main():
     if plt.get_backend().lower() == "agg":
         parser.exit(1, "Matplotlib has no interactive display. Run this from a session with GUI support.\n")
 
-    failed = 0
-    for index, row in enumerate(cases, start=1):
+    for index, row in enumerate(manual_cases, start=1):
         output_path = row["output_path"]
-        print(f"[{index}/{len(cases)}] {output_path or '(missing output path)'}", flush=True)
+        print(f"[{index}/{len(manual_cases)}] {output_path or '(missing output path)'}", flush=True)
         for field in ("reason", "first_slice", "last_slice"):
             if row.get(field):
                 print(f"  {field.replace('_', ' ').capitalize()}  {row[field]}", flush=True)
         try:
-            if not output_path:
-                raise ValueError("review row has no output_path")
-            scan = report.parent / Path(output_path).expanduser()
+            scan = curated_path(report, row)
             axis = int(row["slice_axis"]) if row.get("slice_axis") else nib.load(scan).header.get_dim_info()[2]
             if axis is None:
                 axis = 2
             if axis not in (0, 1, 2):
                 raise ValueError(f"invalid slice axis {axis}")
-            decision = display_ct(scan, show_masks=False, slice_axis=axis, review_title=f"Review {index} of {len(cases)}")
+            decision = display_ct(
+                scan, show_masks=False, slice_axis=axis, review_title=f"Review {index} of {len(manual_cases)}"
+            )
             if decision is not None:
                 apply_decision(report, columns, rows, row, scan, axis, decision)
                 print(f"  Saved as {decision}.", flush=True)
