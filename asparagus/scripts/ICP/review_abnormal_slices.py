@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Review abnormal slices from ct_validation.csv in an interactive CT viewer.
 
-Slice numbers are zero-based, as in the validation report. Deleting slices
-replaces the scan at its original path. Deleting a scan removes it from that
-path. Both actions preserve the original in a nearby .ct_review_originals
-directory. A separate review CSV records decisions and lets you resume.
+Slice numbers are zero-based, as in the validation report. Preview and revert
+slice deletions before saving. Saving replaces the scan in place, and deleting
+the whole scan removes its file. A separate review CSV tracks decisions.
 """
 
 import argparse
@@ -105,7 +104,7 @@ def display_review(image, scan, axis, flagged, reasons, progress):
     initial = flagged[0] if flagged else 0
     x_spacing, y_spacing = np.delete(nib.affines.voxel_sizes(image.affine), axis)
     fig, ax = plt.subplots(figsize=(10, 8))
-    fig.subplots_adjust(left=0.07, right=0.93, top=0.83, bottom=0.31)
+    fig.subplots_adjust(left=0.07, right=0.93, top=0.83, bottom=0.34)
     filename = scan.name if len(scan.name) <= 100 else f"{scan.name[:70]}…{scan.name[-29:]}"
     fig.suptitle(f"{progress}\n{filename}")
     ax.set_axis_off()
@@ -114,81 +113,101 @@ def display_review(image, scan, axis, flagged, reasons, progress):
         aspect=y_spacing / x_spacing, interpolation="nearest",
     )
     slider = Slider(
-        fig.add_axes([0.13, 0.235, 0.57, 0.03]), "Slice", 0, count - 1, valinit=initial, valstep=1, valfmt="%d"
+        fig.add_axes([0.13, 0.275, 0.57, 0.03]), "Slice", 0, count - 1, valinit=initial, valstep=1, valfmt="%d"
     )
-    next_flag = Button(fig.add_axes([0.77, 0.222, 0.18, 0.055]), "Next flagged")
-    entry = TextBox(fig.add_axes([0.28, 0.145, 0.67, 0.053]), "Slices to delete ")
-    status = fig.text(0.055, 0.115, "", va="top", fontsize=10)
-    buttons = [
-        Button(fig.add_axes([0.055, 0.03, 0.19, 0.058]), "Keep as is"),
-        Button(fig.add_axes([0.26, 0.03, 0.28, 0.058]), "Delete selected slices"),
-        Button(fig.add_axes([0.555, 0.03, 0.20, 0.058]), "Delete scan"),
-        Button(fig.add_axes([0.77, 0.03, 0.18, 0.058]), "Skip"),
-    ]
-    decision = pending = None
+    next_flag = Button(fig.add_axes([0.77, 0.262, 0.18, 0.055]), "Next flagged")
+    entry = TextBox(fig.add_axes([0.28, 0.192, 0.67, 0.053]), "Slices to delete ")
+    status = fig.text(0.055, 0.177, "", va="top", fontsize=10)
+    preview_button = Button(fig.add_axes([0.055, 0.081, 0.28, 0.049]), "Preview deletion")
+    revert_button = Button(fig.add_axes([0.35, 0.081, 0.28, 0.049]), "Revert preview")
+    save_button = Button(fig.add_axes([0.645, 0.081, 0.305, 0.049]), "Save slice changes")
+    keep_button = Button(fig.add_axes([0.055, 0.019, 0.28, 0.049]), "Keep as is")
+    delete_button = Button(fig.add_axes([0.35, 0.019, 0.28, 0.049]), "Delete scan")
+    skip_button = Button(fig.add_axes([0.645, 0.019, 0.305, 0.049]), "Skip")
+    decision = None
+    confirm_delete = False
+    visible = list(range(count))
+    selected = []
+    preview_text = ""
 
     def update_slice(value):
-        index = int(value)
+        position = int(value)
+        index = visible[position]
         view.set_data(planes[index].T)
         description = reasons.get(index, "Flagged by validation") if index in flagged else ""
-        ax.set_title(f"Slice {index}  |  Indices 0–{count - 1}  |  Stored axis {axis}\n{shorten(description, width=105)}")
+        label = f"Preview {position + 1}/{len(visible)}  |  Original slice {index}" if selected else f"Original slice {index}"
+        ax.set_title(f"{label}  |  Stored axis {axis}\n{shorten(description, width=105)}")
         fig.canvas.draw_idle()
 
     def jump_to_flag(_event):
-        if flagged:
-            next_index = next((index for index in flagged if index > slider.val), flagged[0])
-            slider.set_val(next_index)
+        positions = [position for position, index in enumerate(visible) if index in flagged]
+        if positions:
+            slider.set_val(next((pos for pos in positions if pos > slider.val), positions[0]))
 
-    def set_pending(value, message):
-        nonlocal pending
-        pending = value
-        buttons[1].label.set_text(
-            "Confirm slice deletion" if value and value[0] == "slices_deleted" else "Delete selected slices"
-        )
-        buttons[2].label.set_text("Confirm scan deletion" if value and value[0] == "deleted" else "Delete scan")
+    def show_status(message, *, confirming=False):
+        nonlocal confirm_delete
+        confirm_delete = confirming
+        delete_button.label.set_text("Confirm scan deletion" if confirming else "Delete scan")
         status.set_text(message)
         fig.canvas.draw_idle()
+
+    def show_stack(indices, original_index):
+        nonlocal visible
+        visible = indices
+        slider.valmax = len(visible) - 1
+        slider.ax.set_xlim(0, slider.valmax)
+        position = min(range(len(visible)), key=lambda pos: abs(visible[pos] - original_index))
+        slider.set_val(position)
 
     def finish(action, indices=()):
         nonlocal decision
         decision = action, indices
         plt.close(fig)
 
-    def delete_slices(_event):
+    def preview_deletion(_event):
+        nonlocal selected, preview_text
         try:
-            selected = parse_slice_numbers(entry.text, count)
-            if not selected:
+            requested = parse_slice_numbers(entry.text, count)
+            if not requested:
                 raise ValueError("Enter the slice numbers to delete, for example 0, 4, 8-10.")
-            _, _, compacted = retained_slices(count, selected)
+            remaining, _, compacted = retained_slices(count, requested)
         except ValueError as error:
-            set_pending(None, str(error))
+            show_status(str(error))
             return
-        choice = "slices_deleted", selected
-        if pending == choice:
-            finish(*choice)
+        selected, preview_text = requested, entry.text
+        show_stack(remaining, visible[int(slider.val)])
+        message = f"Previewing removal of {len(selected)} slices. Save or revert the preview."
+        if compacted:
+            message += "\nSaving closes interior gaps and shifts retained slices."
+        show_status(message)
+
+    def revert_preview(_event):
+        nonlocal selected
+        selected = []
+        show_stack(list(range(count)), visible[int(slider.val)])
+        show_status("Original stack restored. Enter original slice numbers to preview another selection.")
+
+    def save_preview(_event):
+        if selected and entry.text == preview_text:
+            finish("slices_deleted", selected)
         else:
-            message = f"Delete {len(selected)} selected slices? The original will be backed up."
-            if compacted:
-                message = (
-                    "Deleting these slices closes interior gaps and shifts retained slices.\n"
-                    "The original will be backed up."
-                )
-            set_pending(choice, message)
+            show_status("Preview the current selection before saving.")
 
     def delete_scan(_event):
-        choice = "deleted", ()
-        if pending == choice:
-            finish(*choice)
+        if confirm_delete:
+            finish("deleted")
         else:
-            set_pending(choice, "Remove this scan from its current location? The original will be backed up.")
+            show_status("Remove this scan from its current location? Click Confirm scan deletion.", confirming=True)
 
     slider.on_changed(update_slice)
     next_flag.on_clicked(jump_to_flag)
-    entry.on_text_change(lambda _text: set_pending(None, ""))
-    buttons[0].on_clicked(lambda _event: finish("kept"))
-    buttons[1].on_clicked(delete_slices)
-    buttons[2].on_clicked(delete_scan)
-    buttons[3].on_clicked(lambda _event: finish("skipped"))
+    entry.on_text_change(lambda _text: show_status("Preview uses original slice numbers."))
+    preview_button.on_clicked(preview_deletion)
+    revert_button.on_clicked(revert_preview)
+    save_button.on_clicked(save_preview)
+    keep_button.on_clicked(lambda _event: finish("kept"))
+    delete_button.on_clicked(delete_scan)
+    skip_button.on_clicked(lambda _event: finish("skipped"))
     update_slice(initial)
     status.set_text("Enter zero-based numbers or ranges, such as 0, 4, 8-10.")
     try:
@@ -238,11 +257,9 @@ def apply_decision(log, records, scan, image, axis, version, action, selected):
     if scan.is_symlink():
         raise ValueError("deletion requires a scan path that is a regular file")
 
-    backup = scan.parent / ".ct_review_originals" / scan.name
-    backup.parent.mkdir(exist_ok=True)
-    record["backup_path"] = str(backup)
     with TemporaryDirectory(prefix=".ct-review-", dir=scan.parent) as temp:
         staged = Path(temp) / scan.name
+        rollback = Path(temp) / "original"
         if action == "slices_deleted":
             edited, compacted = remove_slices(image, axis, selected)
             record["interior_gaps_compacted"] = compacted
@@ -253,7 +270,7 @@ def apply_decision(log, records, scan, image, axis, version, action, selected):
 
         if scan_version(scan) != version:
             raise ValueError("the scan changed before the decision could be saved")
-        backup.hardlink_to(scan)
+        rollback.hardlink_to(scan)
         changed = False
         try:
             if action == "slices_deleted":
@@ -264,9 +281,7 @@ def apply_decision(log, records, scan, image, axis, version, action, selected):
             write_log(log, records, record)
         except BaseException:
             if changed:
-                backup.replace(scan)
-            else:
-                backup.unlink()
+                rollback.replace(scan)
             raise
 
 
@@ -278,9 +293,6 @@ def review_cases(cases, log, records):
         progress = f"Review {index} of {len(cases)}"
         print(f"{progress}  {scan}", flush=True)
         try:
-            backup = scan.parent / ".ct_review_originals" / scan.name
-            if backup.exists():
-                raise ValueError(f"an original already exists at {backup}; check the prior review before retrying")
             version = scan_version(scan)
             image = nib.load(scan)
             if not isinstance(image, (nib.Nifti1Image, nib.Nifti2Image)) or image.ndim != 3 or min(image.shape) < 2:
