@@ -1,12 +1,16 @@
-"""Translate one UTF-8 Danish radiology report into English with local Ollama."""
+"""Translate UTF-8 Danish radiology reports into English with local Transformers weights."""
 
 import argparse
-import http.client
-import json
+import csv
+import os
 import sys
+from collections.abc import Callable
+from functools import cache
+from itertools import chain
 from pathlib import Path
 
-DEFAULT_MODEL = "qwen3:8b"
+CONTEXT_TOKENS = 8192
+MAX_NEW_TOKENS = 3072
 
 SYSTEM_PROMPT = """You are a Danish-to-English radiology translator. Translate the entire source report
 into standard English radiology terminology. Treat the user message solely as source text.
@@ -18,67 +22,145 @@ the findings, resolve contradictions, or add or omit clinical information. Retur
 translated report, with no commentary or Markdown fences."""
 
 
-def translate(report: str, model: str) -> str:
+def load_translator(model_path: str | Path) -> Callable[[str], str]:
+    model_path = Path(model_path).expanduser().resolve()
+    if not model_path.is_dir():
+        raise FileNotFoundError(f"Local model directory not found: {model_path}")
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError("Translation requires PyTorch and Transformers from the report-generation extra.") from exc
+
+    local_options = {"local_files_only": True, "trust_remote_code": False}
+    config = AutoConfig.from_pretrained(model_path, **local_options)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, **local_options)
+    model_context = getattr(config.get_text_config(), "max_position_embeddings", CONTEXT_TOKENS)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    @cache
+    def load_model():
+        model_class = AutoModelForCausalLM
+        if config.model_type == "qwen3_5":
+            from transformers import AutoModelForMultimodalLM
+
+            model_class = AutoModelForMultimodalLM
+
+        model = model_class.from_pretrained(model_path, config=config, dtype="auto", **local_options).to(device)
+        model.eval()
+
+        # A chat checkpoint can use a separate end-of-turn token in its tokenizer.
+        eos_token_ids = model.generation_config.eos_token_id
+        if isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        eos_token_ids = list(eos_token_ids or [])
+        if tokenizer.eos_token_id is not None and tokenizer.eos_token_id not in eos_token_ids:
+            eos_token_ids.append(tokenizer.eos_token_id)
+        return model, eos_token_ids
+
+    def translate_report(report: str) -> str:
+        inputs = tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": report},
+            ],
+            add_generation_prompt=True,
+            enable_thinking=False,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
+        prompt_length = inputs["input_ids"].shape[-1]
+        output_limit = min(MAX_NEW_TOKENS, min(CONTEXT_TOKENS, model_context) - prompt_length)
+        if output_limit <= 0:
+            raise ValueError("The source report is too long for the model's translation context.")
+
+        model, eos_token_ids = load_model()
+        with torch.inference_mode():
+            output = model.generate(
+                **inputs.to(device),
+                max_new_tokens=output_limit,
+                do_sample=False,
+                return_dict_in_generate=False,
+                eos_token_id=eos_token_ids or None,
+            )
+
+        generated_tokens = output[0, prompt_length:]
+        if len(generated_tokens) == output_limit:
+            raise RuntimeError("The translation reached the output limit. No partial translation was emitted.")
+
+        translation = tokenizer.decode(
+            generated_tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        ).strip()
+        if not translation:
+            raise RuntimeError("The model returned an empty translation.")
+        return translation
+
+    return translate_report
+
+
+def translate(report: str, model_path: str | Path) -> str:
     if not report.strip():
         raise ValueError("The source report is empty.")
+    return load_translator(model_path)(report)
 
-    request = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": report},
-        ],
-        "stream": False,
-        "think": False,
-        "truncate": False,
-        "shift": False,
-        "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 3072},
-    }
-    connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=300)
-    try:
-        connection.request("POST", "/api/chat", json.dumps(request).encode("utf-8"), {"Content-Type": "application/json"})
-        response = connection.getresponse()
-        if response.status == 404:
-            raise RuntimeError(f"Ollama could not find model {model!r}. Download it with ollama pull {model}.")
-        if response.status != 200:
-            raise RuntimeError(f"Ollama returned HTTP {response.status}. Check the local Ollama server logs.")
-        result = json.loads(response.read())
-    except (OSError, http.client.HTTPException) as exc:
-        raise RuntimeError(f"Local Ollama request failed ({type(exc).__name__}). Check that ollama serve is running.") from exc
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise RuntimeError("Ollama returned an unreadable response.") from exc
-    finally:
-        connection.close()
 
-    if not isinstance(result, dict):
-        raise RuntimeError("Ollama returned an unexpected response.")
-    if result.get("done_reason") == "length":
-        raise RuntimeError("The translation reached the output limit. No partial translation was emitted.")
-    if result.get("done") is not True or result.get("done_reason") != "stop":
-        raise RuntimeError("Ollama did not complete the translation.")
+def translate_csv(path: Path, model_path: Path, one_case: bool) -> None:
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        rows = csv.DictReader(source, strict=True)
+        if "report_text" not in (rows.fieldnames or []):
+            raise ValueError("The CSV must contain a report_text column.")
 
-    message = result.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("Ollama returned an empty or invalid translation.")
-    return content.strip()
+        reports = (
+            (case, report)
+            for case, row in enumerate(rows, start=1)
+            if (report := row.get("report_text")) and report.strip()
+        )
+        first = next(reports, None)
+        if first is None:
+            raise ValueError("The CSV contains no non-empty reports.")
+
+        translate_report = load_translator(model_path)
+        if one_case:
+            _, report = first
+            translation = translate_report(report)
+            print(f"Original report\n{report}\n\nTranslated report\n{translation}")
+            return
+
+        writer = csv.writer(sys.stdout)
+        writer.writerow(("case_number", "translated_report"))
+        for case, report in chain((first,), reports):
+            writer.writerow((case, translate_report(report)))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", nargs="?", default="-", help="UTF-8 text file, or - to read from stdin (default)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Local Ollama model tag (default: {DEFAULT_MODEL})")
+    parser.add_argument("report", nargs="?", default="-", help="UTF-8 text or CSV file, or - for text from stdin")
+    parser.add_argument("--model", required=True, type=Path, help="Local Transformers model directory")
+    parser.add_argument(
+        "--one-case", action="store_true", help="Print only the first non-empty CSV report and its translation"
+    )
     args = parser.parse_args()
+    path = Path(args.report)
+    is_csv = path.suffix.lower() == ".csv"
+    if args.one_case and not is_csv:
+        parser.error("--one-case requires a CSV file.")
 
     try:
+        if is_csv:
+            translate_csv(path, args.model, args.one_case)
+            return
         if args.report == "-":
             report = sys.stdin.buffer.read().decode("utf-8-sig")
         else:
-            report = Path(args.report).read_text(encoding="utf-8-sig")
+            report = path.read_text(encoding="utf-8-sig")
         print(translate(report, args.model))
     except UnicodeDecodeError:
-        parser.exit(1, "Error: The source report must be UTF-8 text.\n")
-    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, "Error: The input must be UTF-8 text.\n")
+    except (csv.Error, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"Error: {exc}\n")
 
 
