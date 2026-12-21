@@ -4,10 +4,14 @@ import argparse
 import csv
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from functools import cache
-from itertools import chain
+from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import TextIO
+
+from tqdm import tqdm
 
 CONTEXT_TOKENS = 8192
 MAX_NEW_TOKENS = 3072
@@ -22,7 +26,9 @@ the findings, resolve contradictions, or add or omit clinical information. Retur
 translated report, with no commentary or Markdown fences."""
 
 
-def load_translator(model_path: str | Path) -> Callable[[str], str]:
+def load_batch_translator(
+    model_path: str | Path, *, require_cuda: bool, system_prompt: str = SYSTEM_PROMPT
+) -> Callable[[list[str]], list[str]]:
     model_path = Path(model_path).expanduser().resolve()
     if not model_path.is_dir():
         raise FileNotFoundError(f"Local model directory not found: {model_path}")
@@ -34,12 +40,17 @@ def load_translator(model_path: str | Path) -> Callable[[str], str]:
     except ImportError as exc:
         raise RuntimeError("Translation requires PyTorch and Transformers from the report-generation extra.") from exc
 
+    has_cuda = torch.cuda.is_available()
+    if require_cuda and not has_cuda:
+        raise RuntimeError("Batch translation requires CUDA. Use a Python environment that can see the GPU.")
+    device = torch.device("cuda" if has_cuda else "cpu")
+
     local_options = {"local_files_only": True, "trust_remote_code": False}
     config = AutoConfig.from_pretrained(model_path, **local_options)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, **local_options)
-    model_context = getattr(config.get_text_config(), "max_position_embeddings", CONTEXT_TOKENS)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(model_path, padding_side="left", **local_options)
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model_context = min(CONTEXT_TOKENS, getattr(config.get_text_config(), "max_position_embeddings", CONTEXT_TOKENS))
 
     @cache
     def load_model():
@@ -61,79 +72,209 @@ def load_translator(model_path: str | Path) -> Callable[[str], str]:
             eos_token_ids.append(tokenizer.eos_token_id)
         return model, eos_token_ids
 
-    def translate_report(report: str) -> str:
-        inputs = tokenizer.apply_chat_template(
+    def translate_reports(reports: list[str]) -> list[str]:
+        input_ids = tokenizer.apply_chat_template(
             [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": report},
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": report},
+                ]
+                for report in reports
             ],
             add_generation_prompt=True,
             enable_thinking=False,
             tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
+            return_dict=False,
         )
-        prompt_length = inputs["input_ids"].shape[-1]
-        output_limit = min(MAX_NEW_TOKENS, min(CONTEXT_TOKENS, model_context) - prompt_length)
-        if output_limit <= 0:
-            raise ValueError("The source report is too long for the model's translation context.")
+
+        # Group by output budget so a long prompt does not reduce other reports' budgets.
+        groups: dict[int, list[tuple[int, list[int]]]] = {}
+        for index, ids in enumerate(input_ids):
+            output_limit = min(MAX_NEW_TOKENS, model_context - len(ids))
+            if output_limit <= 0:
+                raise ValueError("The source report is too long for the model's translation context.")
+            groups.setdefault(output_limit, []).append((index, ids))
 
         model, eos_token_ids = load_model()
-        with torch.inference_mode():
-            output = model.generate(
-                **inputs.to(device),
-                max_new_tokens=output_limit,
-                do_sample=False,
-                return_dict_in_generate=False,
-                eos_token_id=eos_token_ids or None,
+        translations = [""] * len(reports)
+        for output_limit, group in groups.items():
+            inputs = tokenizer.pad(
+                {"input_ids": [ids for _, ids in group]},
+                padding=len(group) > 1,
+                return_attention_mask=True,
+                return_tensors="pt",
             )
+            prompt_length = inputs["input_ids"].shape[-1]
+            try:
+                with torch.inference_mode():
+                    output = model.generate(
+                        **inputs.to(device),
+                        max_new_tokens=output_limit,
+                        do_sample=False,
+                        return_dict_in_generate=False,
+                        eos_token_id=eos_token_ids or None,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+            except torch.OutOfMemoryError as exc:
+                raise RuntimeError("The model ran out of memory during generation. Try a smaller --batch-size.") from exc
 
-        generated_tokens = output[0, prompt_length:]
-        if len(generated_tokens) == output_limit:
-            raise RuntimeError("The translation reached the output limit. No partial translation was emitted.")
+            for (index, _), tokens in zip(group, output[:, prompt_length:].tolist(), strict=True):
+                end = next((i for i, token in enumerate(tokens) if token in eos_token_ids), len(tokens))
+                if len(tokens) == output_limit and end >= output_limit - 1:
+                    raise RuntimeError("A translation reached the output limit. No partial translation was emitted.")
+                translation = tokenizer.decode(
+                    tokens[:end], skip_special_tokens=True, clean_up_tokenization_spaces=False
+                ).strip()
+                if not translation:
+                    raise RuntimeError("The model returned an empty translation.")
+                translations[index] = translation
+        return translations
 
-        translation = tokenizer.decode(
-            generated_tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False
-        ).strip()
-        if not translation:
-            raise RuntimeError("The model returned an empty translation.")
-        return translation
+    return translate_reports
 
-    return translate_report
+
+def iter_translations(
+    reports: Iterable[tuple[str, str]], model_path: Path, batch_size: int, *, system_prompt: str = SYSTEM_PROMPT
+) -> Iterator[tuple[str, str, str]]:
+    reports = iter(reports)
+    translate_batch = None
+    while batch := list(islice(reports, batch_size)):
+        if translate_batch is None:
+            translate_batch = load_batch_translator(model_path, require_cuda=batch_size > 1, system_prompt=system_prompt)
+        translations = translate_batch([report for _, report in batch])
+        for (case, report), translation in zip(batch, translations, strict=True):
+            yield case, report, translation
 
 
 def translate(report: str, model_path: str | Path) -> str:
     if not report.strip():
         raise ValueError("The source report is empty.")
-    return load_translator(model_path)(report)
+    return load_batch_translator(model_path, require_cuda=False)([report])[0]
 
 
-def translate_csv(path: Path, model_path: Path, one_case: bool) -> None:
+def merge_csv_translations(
+    output_path: Path,
+    reports: Iterable[tuple[str, str]],
+    model_path: Path,
+    translation_column: str,
+    *,
+    total: int,
+    batch_size: int = 1,
+) -> None:
+    output_path = output_path.resolve()
+    fields = []
+    rows = []
+    if output_path.exists():
+        with output_path.open(encoding="utf-8-sig", newline="") as source:
+            reader = csv.DictReader(source, strict=True)
+            fields = reader.fieldnames or []
+            rows = list(reader)
+        if len(set(fields)) != len(fields) or any(None in row for row in rows):
+            raise ValueError("The output CSV has duplicate headers or rows with extra fields.")
+
+    original_column = "original_report"
+    if original_column not in fields and "report_text" in fields:
+        original_column = "report_text"
+
+    for column in ("case_number", original_column, translation_column):
+        if column not in fields:
+            fields.append(column)
+
+    matching_rows = {}
+    for row in rows:
+        matching_rows.setdefault((row.get("case_number"), row.get(original_column)), row)
+
+    queued: set[tuple[str, str]] = set()
+
+    def pending_reports() -> Iterator[tuple[str, str]]:
+        for case, report in reports:
+            key = (case, report)
+            row = matching_rows.get(key)
+            if row is None:
+                row = {"case_number": case, original_column: report}
+                matching_rows[key] = row
+                rows.append(row)
+            if (row.get(translation_column) or "").strip() or key in queued:
+                progress.update()
+                continue
+            queued.add(key)
+            yield key
+
+    changed = False
+    with tqdm(
+        total=total, desc="Processing reports", unit="report", file=sys.stderr, dynamic_ncols=True, disable=None
+    ) as progress:
+        for case, report, translation in iter_translations(pending_reports(), model_path, batch_size):
+            matching_rows[case, report][translation_column] = translation
+            queued.remove((case, report))
+            changed = True
+            progress.update()
+
+    if changed:
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8-sig", newline="", dir=output_path.parent, delete=False
+            ) as destination:
+                temporary_path = Path(destination.name)
+                writer = csv.DictWriter(destination, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            temporary_path.replace(output_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+
+def iter_csv_reports(source: TextIO) -> Iterator[tuple[str, str]]:
+    rows = csv.DictReader(source, strict=True)
+    if "report_text" not in (rows.fieldnames or []):
+        raise ValueError("The CSV must contain a report_text column.")
+    for case, row in enumerate(rows, start=1):
+        report = row.get("report_text")
+        if report and report.strip():
+            yield row.get("case_number") or str(case), report
+
+
+def translate_csv(
+    path: Path,
+    model_path: Path,
+    one_case: bool,
+    output_path: Path | None,
+    *,
+    batch_size: int = 1,
+    max_reports: int | None = None,
+) -> None:
     with path.open(encoding="utf-8-sig", newline="") as source:
-        rows = csv.DictReader(source, strict=True)
-        if "report_text" not in (rows.fieldnames or []):
-            raise ValueError("The CSV must contain a report_text column.")
-
-        reports = (
-            (case, report)
-            for case, row in enumerate(rows, start=1)
-            if (report := row.get("report_text")) and report.strip()
-        )
+        reports = islice(iter_csv_reports(source), max_reports)
         first = next(reports, None)
         if first is None:
             raise ValueError("The CSV contains no non-empty reports.")
 
-        translate_report = load_translator(model_path)
         if one_case:
             _, report = first
-            translation = translate_report(report)
+            translation = translate(report, model_path)
             print(f"Original report\n{report}\n\nTranslated report\n{translation}")
             return
 
-        writer = csv.writer(sys.stdout)
-        writer.writerow(("case_number", "translated_report"))
-        for case, report in chain((first,), reports):
-            writer.writerow((case, translate_report(report)))
+        total = 1 + sum(1 for _ in reports)
+        source.seek(0)
+        all_reports = islice(iter_csv_reports(source), total)
+        translation_column = f"translated_report_{model_path.name}"
+        if output_path is not None:
+            merge_csv_translations(
+                output_path, all_reports, model_path, translation_column, total=total, batch_size=batch_size
+            )
+            return
+
+        with tqdm(
+            total=total, desc="Translating reports", unit="report", file=sys.stderr, dynamic_ncols=True, disable=None
+        ) as progress:
+            writer = csv.writer(sys.stdout)
+            writer.writerow(("case_number", "original_report", translation_column))
+            for case, report, translation in iter_translations(all_reports, model_path, batch_size):
+                writer.writerow((case, report, translation))
+                progress.update()
 
 
 def main() -> None:
@@ -143,15 +284,29 @@ def main() -> None:
     parser.add_argument(
         "--one-case", action="store_true", help="Print only the first non-empty CSV report and its translation"
     )
+    parser.add_argument("--output", "-o", type=Path, help="Create or update a CSV file with the translations")
+    parser.add_argument("--batch-size", type=int, default=1, help="Maximum reports per CUDA batch (default: 1)")
+    parser.add_argument("--max-reports", type=int, help="Process at most this many non-empty CSV reports")
     args = parser.parse_args()
     path = Path(args.report)
     is_csv = path.suffix.lower() == ".csv"
     if args.one_case and not is_csv:
         parser.error("--one-case requires a CSV file.")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1.")
+    if args.batch_size > 1 and not is_csv:
+        parser.error("--batch-size greater than 1 requires a CSV file.")
+    if args.max_reports is not None:
+        if args.max_reports < 1:
+            parser.error("--max-reports must be at least 1.")
+        if not is_csv:
+            parser.error("--max-reports requires a CSV file.")
 
     try:
         if is_csv:
-            translate_csv(path, args.model, args.one_case)
+            translate_csv(
+                path, args.model, args.one_case, args.output, batch_size=args.batch_size, max_reports=args.max_reports
+            )
             return
         if args.report == "-":
             report = sys.stdin.buffer.read().decode("utf-8-sig")
@@ -162,7 +317,6 @@ def main() -> None:
         parser.exit(1, "Error: The input must be UTF-8 text.\n")
     except (csv.Error, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"Error: {exc}\n")
-
 
 if __name__ == "__main__":
     main()

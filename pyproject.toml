@@ -73,6 +73,7 @@ docs = [
 report-generation = [
     "transformers>=5.20.2",
     "peft>=0.22.0",
+    "nltk>=3.9.2",
 ]
 
 
