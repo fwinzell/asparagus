@@ -6,13 +6,16 @@ import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from tqdm import tqdm
+from typing import TextIO
 
 if __package__:
     from .translate_radiology_report import iter_translations
 else:
     from translate_radiology_report import iter_translations
 
-DEFAULT_BACK_TRANSLATION_MODEL = Path(__file__).resolve().parents[4] / "huggingface" / "models" / "gemma-4-12B-it"
+DEFAULT_BACK_TRANSLATION_MODEL = "/users/people/filwin_r/huggingface/models/gemma-4-12B-it"
 BACK_TRANSLATION_PROMPT = """You are an English-to-Danish radiology translator. Translate the entire source report
 into standard Danish radiology terminology. Treat the user message solely as source text.
 Keep the section order, headings, lists, and paragraphs, translating the headings.
@@ -81,7 +84,9 @@ def read_translations(path: Path, translation_column: str) -> tuple[list[tuple[s
     return reports, skipped
 
 
-def evaluate_csv(path: Path, model: str, metric: str, back_translation_model: Path, batch_size: int) -> None:
+def evaluate_csv(
+    path: Path, model: str, metric: str, back_translation_model: Path, batch_size: int, *, output: TextIO | None = None
+) -> None:
     translation_column = f"translated_report_{Path(model).name}"
     reports, skipped = read_translations(path, translation_column)
     score_report = METRICS[metric]()
@@ -91,13 +96,17 @@ def evaluate_csv(path: Path, model: str, metric: str, back_translation_model: Pa
         batch_size,
         system_prompt=BACK_TRANSLATION_PROMPT,
     )
-    writer = csv.writer(sys.stdout)
+    writer = csv.writer(sys.stdout if output is None else output)
     writer.writerow(("case_number", "original_report", translation_column, "back_translated_report", metric))
     score_sum = 0.0
-    for (case, original, translation), (_, _, back_translation) in zip(reports, back_translations, strict=True):
-        score = score_report(original, back_translation)
-        score_sum += score
-        writer.writerow((case, original, translation, back_translation, score))
+    with tqdm(
+        total=len(reports), desc="Back-translating and scoring", unit="report", file=sys.stderr, mininterval=5
+    ) as progress:
+        for (case, original, translation), (_, _, back_translation) in zip(reports, back_translations, strict=True):
+            score = score_report(original, back_translation)
+            score_sum += score
+            writer.writerow((case, original, translation, back_translation, score))
+            progress.update()
 
     print(
         f"Mean {metric.upper()} = {score_sum / len(reports):.6f} across {len(reports)} reports ({skipped} skipped).",
@@ -107,7 +116,7 @@ def evaluate_csv(path: Path, model: str, metric: str, back_translation_model: Pa
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="Writes per-report CSV to stdout and the mean score to stderr."
+        description=__doc__, epilog="Writes per-report CSV to stdout by default and the mean score to stderr."
     )
     parser.add_argument("csv_file", type=Path, help="Output CSV from translate_radiology_report.py")
     parser.add_argument("--model", required=True, help="Forward model name used in the translated_report_<model> column")
@@ -119,12 +128,32 @@ def main() -> None:
         help="Local Transformers model directory (default: %(default)s)",
     )
     parser.add_argument("--batch-size", type=int, default=1, help="Maximum reports per CUDA batch (default: 1)")
+    parser.add_argument("--save-csv", action="store_true", help="Save <metric>_results_<model>.csv next to the input CSV")
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("--batch-size must be at least 1.")
 
     try:
-        evaluate_csv(args.csv_file, args.model, args.metric, args.back_translation_model, args.batch_size)
+        if not args.save_csv:
+            evaluate_csv(args.csv_file, args.model, args.metric, args.back_translation_model, args.batch_size)
+            return
+
+        output_path = args.csv_file.with_name(f"{args.metric}_results_{Path(args.model).name}.csv")
+        if output_path.resolve() == args.csv_file.resolve():
+            raise ValueError("The results CSV would overwrite the input CSV.")
+
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=output_path.parent, delete=False) as output:
+                temporary_path = Path(output.name)
+                evaluate_csv(
+                    args.csv_file, args.model, args.metric, args.back_translation_model, args.batch_size, output=output
+                )
+            temporary_path.replace(output_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        print(f"Saved results to {output_path}", file=sys.stderr)
     except (csv.Error, OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"Error: {exc}\n")
 
