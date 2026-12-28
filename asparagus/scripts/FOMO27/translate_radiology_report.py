@@ -172,6 +172,22 @@ def report_progress(total: int, description: str, progress_every: int) -> Iterat
     yield update
 
 
+def write_csv_checkpoint(output_path: Path, fields: list[str], rows: list[dict[str, str]]) -> None:
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8-sig", newline="", dir=output_path.parent, delete=False
+        ) as destination:
+            temporary_path = Path(destination.name)
+            writer = csv.DictWriter(destination, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        temporary_path.replace(output_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 def merge_csv_translations(
     output_path: Path,
     reports: Iterable[tuple[str, str]],
@@ -207,45 +223,50 @@ def merge_csv_translations(
         matching_rows.setdefault((row.get("case_number"), row.get(original_column)), row)
 
     queued: set[tuple[str, str]] = set()
+    completed = 0
+    has_unsaved_translations = False
+
+    def save_checkpoint() -> None:
+        nonlocal has_unsaved_translations
+        if has_unsaved_translations:
+            # A failed write must propagate without being retried during cleanup.
+            has_unsaved_translations = False
+            write_csv_checkpoint(output_path, fields, rows)
+
+    def update_progress() -> None:
+        nonlocal completed
+        completed += 1
+        if completed % progress_every == 0:
+            save_checkpoint()
+        advance_progress()
 
     def pending_reports() -> Iterator[tuple[str, str]]:
         for case, report in reports:
             key = (case, report)
             row = matching_rows.get(key)
-            if row is None:
-                row = {"case_number": case, original_column: report}
-                matching_rows[key] = row
-                rows.append(row)
-            if (row.get(translation_column) or "").strip() or key in queued:
+            if key in queued or (row is not None and (row.get(translation_column) or "").strip()):
                 if max_reports is None:
                     update_progress()
                 continue
             queued.add(key)
             yield key
 
-    changed = False
-    with report_progress(total, "Processing reports", progress_every) as update_progress:
-        pending = islice(pending_reports(), max_reports)
-        for case, report, translation in iter_translations(pending, model_path, batch_size):
-            matching_rows[case, report][translation_column] = translation
-            queued.remove((case, report))
-            changed = True
-            update_progress()
-
-    if changed:
-        temporary_path = None
+    with report_progress(total, "Processing reports", progress_every) as advance_progress:
         try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8-sig", newline="", dir=output_path.parent, delete=False
-            ) as destination:
-                temporary_path = Path(destination.name)
-                writer = csv.DictWriter(destination, fieldnames=fields)
-                writer.writeheader()
-                writer.writerows(rows)
-            temporary_path.replace(output_path)
+            pending = islice(pending_reports(), max_reports)
+            for case, report, translation in iter_translations(pending, model_path, batch_size):
+                key = (case, report)
+                row = matching_rows.get(key)
+                if row is None:
+                    row = {"case_number": case, original_column: report}
+                    matching_rows[key] = row
+                    rows.append(row)
+                row[translation_column] = translation
+                has_unsaved_translations = True
+                queued.remove(key)
+                update_progress()
         finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+            save_checkpoint()
 
 
 def iter_csv_reports(source: TextIO) -> Iterator[tuple[str, str]]:
@@ -325,7 +346,7 @@ def main() -> None:
         "--progress-every",
         type=int,
         default=DEFAULT_PROGRESS_EVERY,
-        help="Log CSV progress every N reports in non-interactive sessions (default: %(default)s)",
+        help="Save the output CSV and log non-interactive progress every N reports (default: %(default)s)",
     )
     args = parser.parse_args()
     path = Path(args.report)
