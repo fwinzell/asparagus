@@ -99,19 +99,23 @@ def evaluate_csv(
     writer = csv.writer(sys.stdout if output is None else output)
     writer.writerow(("case_number", "original_report", translation_column, "back_translated_report", metric))
     score_sum = 0.0
+    scored = 0
     with tqdm(
         total=len(reports), desc="Back-translating and scoring", unit="report", file=sys.stderr, mininterval=5
     ) as progress:
         for (case, original, translation), (_, _, back_translation) in zip(reports, back_translations, strict=True):
-            score = score_report(original, back_translation)
-            score_sum += score
+            if back_translation:
+                score = score_report(original, back_translation)
+                score_sum += score
+                scored += 1
+            else:
+                score = ""
+                skipped += 1
             writer.writerow((case, original, translation, back_translation, score))
             progress.update()
 
-    print(
-        f"Mean {metric.upper()} = {score_sum / len(reports):.6f} across {len(reports)} reports ({skipped} skipped).",
-        file=sys.stderr,
-    )
+    mean = f"{score_sum / scored:.6f}" if scored else "N/A"
+    print(f"Mean {metric.upper()} = {mean} across {scored} reports ({skipped} skipped).", file=sys.stderr)
 
 
 def main() -> None:

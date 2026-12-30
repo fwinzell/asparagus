@@ -15,7 +15,7 @@ from typing import TextIO
 from tqdm import tqdm
 
 CONTEXT_TOKENS = 8192
-MAX_NEW_TOKENS = 3072
+MAX_NEW_TOKENS = 4096
 DEFAULT_PROGRESS_EVERY = 100
 
 SYSTEM_PROMPT = """You are a Danish-to-English radiology translator. Translate the entire source report
@@ -123,7 +123,15 @@ def load_batch_translator(
             for (index, _), tokens in zip(group, output[:, prompt_length:].tolist(), strict=True):
                 end = next((i for i, token in enumerate(tokens) if token in eos_token_ids), len(tokens))
                 if len(tokens) == output_limit and end >= output_limit - 1:
-                    raise RuntimeError("A translation reached the output limit. No partial translation was emitted.")
+                    minimum_tokens = output_limit + 1 if end == len(tokens) else output_limit
+                    print(
+                        f"Warning: Translation reached its {output_limit:,}-token output limit. "
+                        f"Completion requires at least {minimum_tokens:,} generated tokens including the stop token. "
+                        "The exact total is unknown. The translation was left blank.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 translation = tokenizer.decode(
                     tokens[:end], skip_special_tokens=True, clean_up_tokenization_spaces=False
                 ).strip()
@@ -263,7 +271,9 @@ def merge_csv_translations(
                     rows.append(row)
                 row[translation_column] = translation
                 has_unsaved_translations = True
-                queued.remove(key)
+                # Retry capped reports on the next run, even if they occur again in this input file.
+                if translation:
+                    queued.remove(key)
                 update_progress()
         finally:
             save_checkpoint()
