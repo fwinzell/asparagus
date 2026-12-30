@@ -136,7 +136,7 @@ def load_batch_translator(
                     tokens[:end], skip_special_tokens=True, clean_up_tokenization_spaces=False
                 ).strip()
                 if not translation:
-                    raise RuntimeError("The model returned an empty translation.")
+                    print("Warning: The model returned an empty translation.", file=sys.stderr, flush=True)
                 translations[index] = translation
         return translations
 
